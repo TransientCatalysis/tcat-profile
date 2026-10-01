@@ -98,3 +98,26 @@ def test_a_held_constant_is_not_walked(tmp_path, monkeypatch):
     ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
     with pytest.raises(ToolError, match="held them"):
         cli._profile(ctx)
+
+
+def test_only_walked_constants_get_a_profile_state(tmp_path, monkeypatch):
+    """A held or unwalked constant has no profile: calling it 'no crossing' would read
+    as 'unbounded' (the first live walk labelled the HELD scale that way)."""
+    from tcat_profile.walk import ProfileResult
+
+    report, _ = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    report["runs"][0]["pinned"] = {"log10_scale": -2.0}
+    names = ("k1", "k2", "log10_scale")
+    result = ProfileResult(names=names, k_hat=np.array([1.0, 2.0, -2.0]), rss_reference=1e-5,
+                           threshold_ratio=1.02, n_eff=100.0, lower=[0.8, None, None],
+                           upper=[1.2, None, None], points={n: [] for n in names},
+                           best_point=np.array([1.0, 2.0, -2.0]))
+    monkeypatch.setattr(cli.walk_mod, "profile", lambda *a, **k: result)
+    monkeypatch.setattr(cli.kdata, "constant_bounds", lambda m: [[-8.0, 13.0], [-8.0, 13.0]])
+    ctx = _ctx(tmp_path, report, {"constants": "k1"})
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    cli._profile(ctx)
+    written = json.loads((ctx.workdir / "profile-report.json").read_text())
+    assert written["states"] == {"k1": "two-sided"}
+    ensemble = json.loads((ctx.workdir / "ensemble.json").read_text())
+    assert ensemble["identifiability"]["states"] == {"k1": "two-sided"}
