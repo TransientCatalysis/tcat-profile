@@ -1,0 +1,100 @@
+"""Each refusal GATES: the walk never starts on an objective it cannot vouch for."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from tcat_profile import cli
+from tcat_tool.sdk.contract import ToolError
+
+
+def _ctx(tmp_path, report, parameters=None):
+    fit = tmp_path / "fit"
+    fit.mkdir()
+    (fit / "report.json").write_text(json.dumps(report))
+    work = tmp_path / "work"
+    work.mkdir()
+    return SimpleNamespace(inputs=["fit-x-2026-01-01-abcdef"], input_path=lambda i: fit,
+                           parameters=dict(parameters or {}), store=None, workdir=work,
+                           log=lambda *_: None)
+
+
+def test_a_joint_fit_is_refused_by_name(tmp_path):
+    ctx = _ctx(tmp_path, {"parameters": ["dH_CO*"], "theta": [0.0]})
+    with pytest.raises(ToolError, match="joint"):
+        cli._profile(ctx)
+
+
+def test_an_input_that_is_not_a_fit_is_refused(tmp_path):
+    ctx = _ctx(tmp_path, {})
+    (tmp_path / "fit" / "report.json").unlink()
+    with pytest.raises(ToolError, match="not a fit artifact"):
+        cli._profile(ctx)
+
+
+def _patched(monkeypatch, *, reported_rss, rss, n_runs=1):
+    """Everything below the rebuild replaced, so the gates are what is tested."""
+    entry = {"label": "run-a", "temperature_K": 459.15, "constants": ["k1", "k2"],
+             "log10_k": [1.0, 2.0], "log10_scale": -2.0, "pinned": {},
+             "objective_sum_of_squares": reported_rss}
+    report = {"runs": [dict(entry, label=f"run-{c}") for c in "ab"[:n_runs]]}
+    monkeypatch.setattr(cli, "read_record", lambda d: {"inputs": ["spec-x", "conc-x"], "parameters": {}})
+    monkeypatch.setattr(cli, "_read_spec", lambda d: {})
+    monkeypatch.setattr(cli.mech_mod, "from_document", lambda d: SimpleNamespace())
+    monkeypatch.setattr(cli.mech_mod, "spec_reactor", lambda m: None)
+    run = SimpleNamespace(temperature_K=459.15)
+    monkeypatch.setattr(cli, "_rebuild_runs", lambda s, r, m: ([run] * n_runs, {}))
+    resid = np.sqrt(rss) * np.ones(1)
+    monkeypatch.setattr(cli.kdata, "_make_residual",
+                        lambda *a, **k: (None, lambda v: resid, lambda v: 0.0))
+    walked = []
+    monkeypatch.setattr(cli.walk_mod, "profile", lambda *a, **k: walked.append(k) or (_ for _ in ()).throw(
+        AssertionError("the walk must not start")))
+    return report, walked
+
+
+def test_a_residual_that_does_not_reproduce_the_fit_is_refused_before_the_walk(tmp_path, monkeypatch):
+    """The in-notebook walk ran over the whole record while the fit was windowed:
+    a different objective, and the reference 'moved' for a reason that was not the fit."""
+    report, walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.3e-5)
+    ctx = _ctx(tmp_path, report)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(ToolError, match="different objective"):
+        cli._profile(ctx)
+    assert walked == []
+
+
+def test_a_fit_with_several_runs_needs_the_run_named(tmp_path, monkeypatch):
+    report, walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5, n_runs=2)
+    ctx = _ctx(tmp_path, report)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(ToolError, match="--run"):
+        cli._profile(ctx)
+    assert walked == []
+
+
+@pytest.mark.parametrize("parameters,match", [
+    ({"restarts": 3}, "not implemented"),
+    ({"constants": "k9"}, "cannot walk"),
+])
+def test_a_parameter_the_walk_cannot_honour_is_refused(tmp_path, monkeypatch, parameters, match):
+    report, walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    ctx = _ctx(tmp_path, report, parameters)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(ToolError, match=match):
+        cli._profile(ctx)
+    assert walked == []
+
+
+def test_a_held_constant_is_not_walked(tmp_path, monkeypatch):
+    report, walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    report["runs"][0]["pinned"] = {"log10_scale": -2.0}
+    ctx = _ctx(tmp_path, report, {"constants": "log10_scale"})
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(ToolError, match="held them"):
+        cli._profile(ctx)

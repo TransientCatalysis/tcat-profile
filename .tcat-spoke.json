@@ -1,0 +1,19 @@
+{
+  "standard_version": "0.6.0",
+  "spoke_id": "tcat-profile",
+  "kind": "analysis",
+  "name": "tcat-profile",
+  "stewards": [
+    {
+      "name": "A. J. Medford",
+      "institution": "Georgia Institute of Technology",
+      "role": "analysis_owner",
+      "github": "ajmedford",
+      "orcid": "0000-0001-8311-9581"
+    }
+  ],
+  "maturity": {
+    "rung": "sandbox"
+  },
+  "notes": "Implements the declared tool `tcat-profile`: a profile-likelihood walk over the constants of a per-temperature fit, minted as an uncertainty ensemble with the reference-moved finding and a best point that tcat-fit can take as its anchor."
+}
