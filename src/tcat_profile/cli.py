@@ -234,7 +234,10 @@ def _profile(ctx: RunContext) -> None:
         admissible=lambda v: float(newton_worst(jnp.asarray(v))) <= kint.NEWTON_ADMISSIBLE,
         log=ctx.log)
 
-    walked = [n for n in names if n in result.points]
+    # Only what was walked has a profile state. A held constant was never walked,
+    # and an unwalked one has no bound sought: labelling either "no crossing" would
+    # read as "unbounded", which is a finding nobody made.
+    walked = list(only) if only is not None else [n for n in names if n not in held]
     states = {n: _state(result.lower[names.index(n)], result.upper[names.index(n)]) for n in walked}
     best = np.asarray(result.best_point if result.best_point is not None else theta, float)
     ctx.log(f"reference moved {result.reference_moved:.2%}; "
