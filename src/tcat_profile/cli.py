@@ -113,6 +113,20 @@ def _name(_args, inputs) -> str:
     return _short_name("-".join(parts)) if parts else "profile"
 
 
+def _walk_problem(mech, run, censoring, solver):
+    """The walk's residual, Jacobian and admissibility closures, from picklable
+    inputs, exactly as `_profile` builds them: what a worker process rebuilds
+    (`walk.profile(setup=...)`, `tcat_fit.parallel`)."""
+    import jax
+    import jax.numpy as jnp
+
+    _predict, resid_fn, newton_worst = kdata._make_residual(mech, run, censoring, solver=solver)
+    jac_fn = jax.jit(jax.jacfwd(resid_fn))
+    return (lambda v: np.asarray(resid_fn(jnp.asarray(v))),
+            lambda v: np.asarray(jac_fn(jnp.asarray(v))),
+            lambda v: float(newton_worst(jnp.asarray(v))) <= kint.NEWTON_ADMISSIBLE)
+
+
 def _read_spec(directory: Path) -> dict:
     for candidate in sorted(Path(directory).glob("*.json")):
         if candidate.name == "provenance.json":
@@ -232,7 +246,9 @@ def _profile(ctx: RunContext) -> None:
         channel_residuals=lambda v: [residual(v)], pins=held or None, only=only, level=level,
         refine_decades=refine,
         admissible=lambda v: float(newton_worst(jnp.asarray(v))) <= kint.NEWTON_ADMISSIBLE,
-        log=ctx.log)
+        log=ctx.log,
+        # the same three closures, rebuilt in each worker: the chains run concurrently
+        setup=_walk_problem, setup_args=(mech, run, censoring, solver))
 
     # Only what was walked has a profile state. A held constant was never walked,
     # and an unwalked one has no bound sought: labelling either "no crossing" would

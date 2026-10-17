@@ -89,11 +89,129 @@ class ProfileResult:
         }
 
 
+def _reopt(problem, j, pin, warm, k_hat, bounds, unheld, max_nfev, names, lines):
+    residual_np, jacobian_np, admissible = problem
+    # Every UNHELD constant re-optimises, not only the walked ones. Until
+    # 2026-09-07 this read `walked`, so `only=[a, b]` froze every other
+    # constant at the optimum and the walk answered a CONDITIONAL question
+    # while the docstring promised a profile -- two constants came back
+    # with the identical width, narrower than their linearised ones.
+    free_idx = [i for i in unheld if i != j]
+
+    def scatter(v):
+        # Start from the optimum so the HELD slots carry their values;
+        # every other slot is overwritten below.
+        full = k_hat.copy()
+        full[free_idx] = v
+        full[j] = pin
+        return full
+
+    def reduced(v):
+        return residual_np(scatter(v))
+
+    kwargs = {}
+    if jacobian_np is not None:
+        def reduced_jac(v):
+            return np.asarray(jacobian_np(scatter(v)))[:, free_idx]
+        kwargs["jac"] = reduced_jac
+    else:
+        kwargs["diff_step"] = 1e-4
+
+    best = None
+    for start in {tuple(np.asarray(w)[free_idx]) for w in warm}:
+        # A pin far enough out can make the model unintegrable (non-finite
+        # residual or Jacobian); that is the profile's honest END in this
+        # direction, not an error -- same treatment as the fitters'
+        # multistart loops.
+        try:
+            sol = optimize.least_squares(
+                reduced, np.clip(start, bounds[free_idx, 0],
+                                 bounds[free_idx, 1]),
+                bounds=(bounds[free_idx, 0], bounds[free_idx, 1]),
+                x_scale="jac", max_nfev=max_nfev, **kwargs)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            continue
+        if not np.isfinite(sol.cost):
+            continue
+        if admissible is not None and not admissible(scatter(sol.x)):
+            lines.append(f"{names[j]} {pin:+.2f}: re-optimisation left the solution "
+                         "manifold; start discarded")
+            continue
+        if best is None or sol.cost < best.cost:
+            best = sol
+    if best is None:
+        fallback = (np.asarray(warm[0])[free_idx] if len(warm)
+                    else k_hat[free_idx])
+        return float("inf"), scatter(fallback)
+    # Exactly rounded, so the walk's RSS does not depend on which process
+    # re-optimised (tcat_fit.parallel.sum_of_squares).
+    from tcat_fit import parallel as _parallel
+
+    return _parallel.sum_of_squares(best.fun), scatter(best.x)
+
+
+def _walk_chain(problem, unit):
+    """One constant's walk in one direction: a `tcat_fit.parallel` unit.
+
+    Returns the steps it took, `(pin, rss, point)` in order, and the progress
+    lines the serial walk would have logged, in order, for the caller to replay.
+    """
+    (j, direction, k_hat, bounds, unheld, step_decades, max_steps, max_nfev,
+     threshold, rss_ref, names) = unit
+    name = names[j]
+    steps, lines = [], []
+    warm_full = k_hat.copy()
+    for s in range(1, max_steps + 1):
+        pin = float(k_hat[j]) + direction * step_decades * s
+        if pin < bounds[j, 0] or pin > bounds[j, 1]:
+            break
+        rss, at = _reopt(problem, j, pin, (warm_full, k_hat), k_hat, bounds, unheld,
+                         max_nfev, names, lines)
+        if not np.isfinite(rss):
+            lines.append(f"{name} {pin:+.2f}: model unintegrable; direction ends")
+            break
+        warm_full = at
+        steps.append((pin, rss, at))
+        lines.append(f"{name} {pin:+.2f}: rss {rss:.5g}")
+        if rss > threshold * rss_ref * 1.5:
+            break
+    return steps, lines
+
+
+def _crossing(problem, unit):
+    """Where one side of one constant's profile crosses the threshold: a
+    `tcat_fit.parallel` unit. The bracket from the walk is bisected to
+    `refine_decades`; None when the walk found no bracket on that side."""
+    (j, direction, ratio_pts, threshold, refine_decades, reference, k_hat, bounds,
+     unheld, max_nfev, names) = unit
+    lines = []
+    side = [(pin, r) for pin, r in ratio_pts
+            if direction * (pin - float(k_hat[j])) >= 0]
+    side.sort(key=lambda t: direction * t[0])
+    for (x0, r0_), (x1, r1_) in zip(side, side[1:]):
+        if (r0_ - threshold) * (r1_ - threshold) < 0:
+            lo_pin, hi_pin = sorted((x0, x1))
+            # bisect the bracket
+            while hi_pin - lo_pin > refine_decades:
+                mid = 0.5 * (lo_pin + hi_pin)
+                rss, _ = _reopt(problem, j, mid, (k_hat,), k_hat, bounds, unheld, max_nfev,
+                                names, lines)
+                r_mid = rss / reference
+                below = (r_mid < threshold)
+                if (direction > 0) == below:
+                    lo_pin = mid
+                else:
+                    hi_pin = mid
+            return 0.5 * (lo_pin + hi_pin), lines
+    return None, lines
+
+
 def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
             jacobian_np=None, pins=None, only=None, step_decades=0.4,
             max_steps=10,
             refine_decades=0.05, max_nfev=100, level=0.95,
-            admissible=None, log=lambda s: None) -> ProfileResult:
+            admissible=None, log=lambda s: None, setup=None,
+            setup_args=()) -> ProfileResult:
     """Walk every estimated constant's profile.
 
     ``residual_np(v) -> np.ndarray`` is the fit's own weighted residual over
@@ -119,6 +237,11 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
     the profile answers the same conditional question the fit did), and it does
     not count toward ``p`` in the F-form threshold -- a parameter that consumed
     no degree of freedom cannot be charged one.
+
+    ``setup(*setup_args) -> (residual_np, jacobian_np, admissible)`` rebuilds
+    those three from picklable inputs; given, the (constant, direction) chains run
+    concurrently in worker processes (`tcat_fit.parallel`, `TCAT_WORKERS`), with
+    the result identical to the serial walk. Without it the walk is serial.
     """
     k_hat = np.asarray(k_hat, dtype=float)
     bounds = np.asarray(bounds, dtype=float)
@@ -170,82 +293,36 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
     best_seen = rss_ref
     best_point = k_hat.copy()
 
-    def reopt(j, pin, warm):
-        # Every UNHELD constant re-optimises, not only the walked ones. Until
-        # 2026-09-07 this read `walked`, so `only=[a, b]` froze every other
-        # constant at the optimum and the walk answered a CONDITIONAL question
-        # while the docstring promised a profile -- two constants came back
-        # with the identical width, narrower than their linearised ones.
-        free_idx = [i for i in unheld if i != j]
+    # Each (constant, direction) chain is a warm-started walk -- sequential within
+    # itself, independent of every other chain -- so the chains are the units
+    # that run concurrently (`tcat_fit.parallel`). They are replayed below in the
+    # serial order (constant by constant, downward then upward), so the running
+    # minimum `best_seen` is updated exactly as the serial walk updated it.
+    problem = (residual_np, jacobian_np, admissible)
+    units = [(j, direction, k_hat, bounds, unheld, step_decades, max_steps, max_nfev,
+              threshold, rss_ref, names)
+             for j in walked for direction in (-1.0, +1.0)]
+    if setup is not None:
+        from tcat_fit import parallel as _parallel
 
-        def scatter(v):
-            # Start from the optimum so the HELD slots carry their values;
-            # every other slot is overwritten below.
-            full = k_hat.copy()
-            full[free_idx] = v
-            full[j] = pin
-            return full
-
-        def reduced(v):
-            return residual_np(scatter(v))
-
-        kwargs = {}
-        if jacobian_np is not None:
-            def reduced_jac(v):
-                return np.asarray(jacobian_np(scatter(v)))[:, free_idx]
-            kwargs["jac"] = reduced_jac
-        else:
-            kwargs["diff_step"] = 1e-4
-
-        best = None
-        for start in {tuple(np.asarray(w)[free_idx]) for w in warm}:
-            # A pin far enough out can make the model unintegrable (non-finite
-            # residual or Jacobian); that is the profile's honest END in this
-            # direction, not an error -- same treatment as the fitters'
-            # multistart loops.
-            try:
-                sol = optimize.least_squares(
-                    reduced, np.clip(start, bounds[free_idx, 0],
-                                     bounds[free_idx, 1]),
-                    bounds=(bounds[free_idx, 0], bounds[free_idx, 1]),
-                    x_scale="jac", max_nfev=max_nfev, **kwargs)
-            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-                continue
-            if not np.isfinite(sol.cost):
-                continue
-            if admissible is not None and not admissible(scatter(sol.x)):
-                log(f"{names[j]} {pin:+.2f}: re-optimisation left the solution "
-                    "manifold; start discarded")
-                continue
-            if best is None or sol.cost < best.cost:
-                best = sol
-        if best is None:
-            fallback = (np.asarray(warm[0])[free_idx] if len(warm)
-                        else k_hat[free_idx])
-            return float("inf"), scatter(fallback)
-        return 2.0 * float(best.cost), scatter(best.x)
+        chains = _parallel.map_units(_walk_chain, units, setup=setup, setup_args=setup_args,
+                                     problem=problem, log=log)
+    else:
+        chains = [_walk_chain(problem, u) for u in units]
 
     raw = {}
+    chain = iter(chains)
     for j in walked:
         name = names[j]
         pts = [(float(k_hat[j]), rss_ref)]
-        for direction in (-1.0, +1.0):
-            warm_full = k_hat.copy()
-            for s in range(1, max_steps + 1):
-                pin = float(k_hat[j]) + direction * step_decades * s
-                if pin < bounds[j, 0] or pin > bounds[j, 1]:
-                    break
-                rss, at = reopt(j, pin, (warm_full, k_hat))
-                if not np.isfinite(rss):
-                    log(f"{name} {pin:+.2f}: model unintegrable; direction ends")
-                    break
+        for _direction in (-1.0, +1.0):
+            steps, lines = next(chain)
+            for pin, rss, at in steps:
                 if rss < best_seen:
                     best_seen, best_point = rss, np.asarray(at, float).copy()
-                warm_full = at
                 pts.append((pin, rss))
-                log(f"{name} {pin:+.2f}: rss {rss:.5g}")
-                if rss > threshold * rss_ref * 1.5:
-                    break
+            for line in lines:
+                log(line)
         raw[name] = sorted(pts)
 
     # Normalise against the best point seen anywhere -- a ratio against a
@@ -255,42 +332,39 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
 
     lower, upper, points = [], [], {}
     walked_set = set(walked)
+    # Each bound is bisected from its bracket, independently of every other
+    # bound once `reference` is known: a second set of units, replayed in the
+    # serial order (constant by constant, lower then upper).
+    crossing_units, crossing_slots = [], []
     for j, name in enumerate(names):
         if j in held or j not in walked_set:
             # No bound is reported for a constant that was not walked, whether
             # because it was HELD or because `only` did not ask for it. The
             # one-sided statement its own evidence supports belongs in the
             # report, not here (Raue et al. 2009).
-            lower.append(None)
-            upper.append(None)
             points[name] = [(float(k_hat[j]), 1.0)]
             continue
         ratio_pts = [(pin, rss / reference) for pin, rss in raw[name]]
         points[name] = ratio_pts
+        for direction in (-1.0, +1.0):
+            crossing_slots.append((j, direction))
+            crossing_units.append((j, direction, ratio_pts, threshold, refine_decades, reference,
+                                   k_hat, bounds, unheld, max_nfev, names))
+    if setup is not None and crossing_units:
+        from tcat_fit import parallel as _parallel
 
-        def crossing(direction):
-            side = [(pin, r) for pin, r in ratio_pts
-                    if direction * (pin - float(k_hat[j])) >= 0]
-            side.sort(key=lambda t: direction * t[0])
-            for (x0, r0_), (x1, r1_) in zip(side, side[1:]):
-                if (r0_ - threshold) * (r1_ - threshold) < 0:
-                    lo_pin, hi_pin = sorted((x0, x1))
-                    lo_r = r0_ if x0 < x1 else r1_
-                    # bisect the bracket
-                    while hi_pin - lo_pin > refine_decades:
-                        mid = 0.5 * (lo_pin + hi_pin)
-                        rss, _ = reopt(j, mid, (k_hat,))
-                        r_mid = rss / reference
-                        below = (r_mid < threshold)
-                        if (direction > 0) == below:
-                            lo_pin = mid
-                        else:
-                            hi_pin = mid
-                    return 0.5 * (lo_pin + hi_pin)
-            return None
-
-        lower.append(crossing(-1.0))
-        upper.append(crossing(+1.0))
+        crossed = _parallel.map_units(_crossing, crossing_units, setup=setup,
+                                      setup_args=setup_args, problem=problem, log=log)
+    else:
+        crossed = [_crossing(problem, u) for u in crossing_units]
+    found = {}
+    for slot, (value, lines) in zip(crossing_slots, crossed):
+        for line in lines:
+            log(line)
+        found[slot] = value
+    for j, name in enumerate(names):
+        lower.append(found.get((j, -1.0)))
+        upper.append(found.get((j, +1.0)))
 
     return ProfileResult(
         names=tuple(names), k_hat=k_hat, rss_reference=reference,
