@@ -58,7 +58,7 @@ DEFAULT_REFINE_DECADES = 0.01
 #: The walk re-optimises every pin from two starts (the warm chain and the
 #: optimum); that is the measured noise floor fix, built into `walk.profile`. A
 #: different count is declared and not implemented, so it is refused rather than
-#: hashed and ignored (fragile 47).
+#: hashed and ignored.
 RESTARTS = 2
 #: The rebuilt residual must reproduce the fit's reported RSS to this relative
 #: tolerance, or the walk would be over a different objective.

@@ -216,8 +216,8 @@ def test_only_walks_a_subset_while_the_rest_stay_free():
 
 def test_a_reoptimisation_that_leaves_the_solution_manifold_is_discarded():
     """`admissible` is the integrator's certificate. Without it the walk finds the
-    unconverged trajectories that outfit every solution (fragile 47): measured
-    2026-09-07 on B29 200 C, the reference "moved" 44.8% to a non-solution."""
+    unconverged trajectories that outfit every solution: measured 2026-09-07 on
+    real PRBS data, the reference "moved" by tens of per cent to a non-solution."""
     import numpy as _np
 
     from tcat_profile import walk as _pf

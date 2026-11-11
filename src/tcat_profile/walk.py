@@ -1,11 +1,10 @@
 """Profile likelihood: the bounds the data actually supports.
 
 The walk behind `tcat-profile`. Promoted from the axial notebook's prototype
-(2026-08-29) with its measured noise problems fixed, and moved here from
-`tcat_coox.profile` on 2026-10-01 so a tool can mint it (a campaign implements no
-tool; `tcat_coox.profile` re-exports this module). A profile walks one constant away from the optimum,
-re-optimising all the others at every pin, and reports where the fit genuinely
-degrades -- the assumption-light replacement for a linearized interval on a
+(2026-08-29) with its measured noise problems fixed, and moved here from the
+campaign package on 2026-10-01 so a tool can mint it (a campaign implements no
+tool). A profile walks one constant away from the optimum, re-optimising all
+the others at every pin, and reports where the fit genuinely degrades -- the assumption-light replacement for a linearized interval on a
 ridged, non-quadratic objective, and the honest translation of "flagged
 unidentifiable" into "bounded below at X, unbounded above".
 
@@ -13,11 +12,11 @@ Three corrections, each of which the prototype measured the absence of:
 
 1. **The threshold is the F-form at the EFFECTIVE sample size.** The noise
    level is estimated, not known, and PRBS residuals are autocorrelated; the
-   naive Delta-chi2 = 3.84 cutoff reads ~25-30% too tight on a windowed fit and
-   approaches sqrt(tau) ~ 3.5 too tight on CO2-dominated records.
+   naive Delta-chi2 = 3.84 cutoff reads noticeably too tight on a windowed fit
+   and approaches a factor sqrt(tau) too tight on strongly autocorrelated records.
 2. **Every re-optimisation is best-of-two starts** (warm chain and the
-   optimum), because a single budgeted start measured a 5-15% noise floor --
-   larger than the 3% threshold it was resolving.
+   optimum), because a single budgeted start measured a noise floor larger
+   than the threshold it was resolving.
 3. **The reference RSS is the best value seen ANYWHERE in the study.** The
    prototype's profiles dipped below 1.0 because the base fit was not the
    floor; ratios against a moving floor are meaningless. If the walks find a
@@ -225,7 +224,7 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
     ``admissible(v) -> bool`` is the integrator's convergence certificate at
     the full vector. A re-optimisation that lands on an inadmissible point is
     discarded exactly like a non-finite one: an unconverged trajectory fits
-    better than any solution of the equations (fragile 47), so without this
+    better than any solution of the equations, so without this
     gate the walk finds one, reports the reference "moved" by tens of per
     cent, and every bound is measured against a non-solution.
 
