@@ -15,7 +15,7 @@ authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # numpy, scipy and jax are imported on every run (the walk and the rebuilt
 # residual), so they are dependencies, not an extra.
 dependencies = [
-    "tcat-tool-standard>=0.6.1",
+    "tcat-tool-standard>=0.7",
     "tcat-kinetics>=0.1",
     "tcat-fit>=0.1",
     "numpy",

@@ -82,14 +82,8 @@ def _hashed(args, params: dict) -> dict:
     A default is removed, so passing it and omitting it are one id. `constants` is
     a set -- the walk's order does not change its result -- so it is sorted.
     `run` names which run is walked and is hashed whenever given. Each may be a
-    flag or a `--param`; the two disagreeing is refused, and an unknown `--param`
-    is refused rather than hashed and ignored."""
-    unknown = sorted(set(params) - KNOWN_PARAMETERS)
-    if unknown:
-        hint = (" The walk's re-optimisation is best-of-two (warm chain and optimum), "
-                "built in; `restarts` is not a parameter." if "restarts" in unknown else "")
-        raise ToolError(f"unknown parameter(s) {unknown}; tcat-profile reads "
-                        f"{sorted(KNOWN_PARAMETERS)}.{hint}")
+    flag or a `--param`; the two disagreeing is refused. An unknown `--param` never
+    gets here: the SDK refuses it (`known_parameters`)."""
     out = dict(params)
     for key in ("constants", "run", "level", "refine_decades"):
         value = getattr(args, key)
@@ -349,6 +343,7 @@ PROFILE = Tool(
     max_inputs=1,
     add_arguments=_arguments,
     hashed_parameters=_hashed,
+    known_parameters=KNOWN_PARAMETERS,
     artifact_name=_name,
     default_durability="durable",
     notes="tcat-profile. Gradientless per-temperature fits only.",
