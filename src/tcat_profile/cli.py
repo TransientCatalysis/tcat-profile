@@ -43,10 +43,10 @@ from tcat_tool.sdk.provenance import read_record
 from tcat_kinetics import data as kdata
 from tcat_kinetics import integrate as kint
 from tcat_kinetics import mechanism as mech_mod
-from tcat_kinetics._cli import _short_name
+from tcat_tool.sdk import short_name
 
 from . import walk as walk_mod
-from .inputs import FitInputsError, classify_fit_inputs
+from tcat_kinetics.data import FitInputsError, classify_fit_inputs
 
 #: This repository, stamped into every record this tool writes (not hashed: the
 #: identity is the source digest; this says where that source lives).
@@ -110,7 +110,7 @@ def _hashed(args, params: dict) -> dict:
 def _name(_args, inputs) -> str:
     stem = inputs[0].split("-20")[0] if inputs else "profile"
     parts = [p for p in stem.split("-") if p not in ("fit",)]
-    return _short_name("-".join(parts)) if parts else "profile"
+    return short_name("-".join(parts)) if parts else "profile"
 
 
 def _walk_problem(mech, run, censoring, solver):
@@ -142,7 +142,7 @@ def _rebuild_runs(store, record: dict, mech, log=lambda _s: None) -> tuple[list,
 
     Mirrors the fitter: inputs after the specification are data, except a seed --
     a fit anchor, a reduction rung's parent seed, or one the store lacks (a seed is
-    recorded, not needed) -- which is skipped (`inputs.classify_fit_inputs`); the
+    recorded, not needed) -- which is skipped (`tcat_kinetics.data.classify_fit_inputs`); the
     recorded window is re-applied. Missing data is refused by name."""
     settings = dict(record.get("parameters", {}))
     dt = float(settings.get("dt", 0.05))
@@ -150,7 +150,7 @@ def _rebuild_runs(store, record: dict, mech, log=lambda _s: None) -> tuple[list,
         sorted_inputs = classify_fit_inputs(store, record)
     except FitInputsError as exc:
         raise ToolError(str(exc)) from None
-    for artifact_id, kind in sorted_inputs.seeds:
+    for artifact_id, kind, _index in sorted_inputs.seeds:
         log(f"skipping the fit's seed {artifact_id} ({kind})")
     runs = []
     for artifact_id in sorted_inputs.data:
@@ -254,8 +254,12 @@ def _profile(ctx: RunContext) -> None:
     ctx.log(f"walking {entry['label']} at {run.temperature_K - 273.15:.0f} C: residual reproduced "
             f"(RSS {rss:.6g}), held {sorted(held) or 'nothing'}, solver {solver or kint.DEFAULT_SOLVER}")
 
+    # The scale's box is the one the fit RECORDED for this run (centred on the
+    # record's physical value when it states one), not the fixed default: a walk in
+    # a different box than the fit was refused outside would report a bound the fit
+    # never had, or miss one it did.
     bounds = np.vstack([np.array(kdata.constant_bounds(mech), float),
-                        np.array([kdata.LOG10_SCALE_BOUNDS])])
+                        np.array([kdata.fitted_scale_box(entry.get("scale_policy"))])])
     level = float(ctx.parameters.get("level", DEFAULT_LEVEL))
     refine = float(ctx.parameters.get("refine_decades", DEFAULT_REFINE_DECADES))
     result = walk_mod.profile(

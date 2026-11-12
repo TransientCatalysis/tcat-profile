@@ -120,3 +120,29 @@ def test_only_walked_constants_get_a_profile_state(tmp_path, monkeypatch):
     assert written["states"] == {"k1": "two-sided"}
     ensemble = json.loads((ctx.workdir / "ensemble.json").read_text())
     assert ensemble["identifiability"]["states"] == {"k1": "two-sided"}
+
+
+class _WalkStarted(Exception):
+    pass
+
+
+def test_the_walk_box_for_the_scale_is_the_one_the_fit_recorded(tmp_path, monkeypatch):
+    """The scale's box is read from the run's `scale_policy` (the fitter centres it on
+    the record's physical value), not the fixed default: a walk in a box the fit was
+    not refused outside of reports bounds the fit never had."""
+    report, _walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    report["runs"][0]["scale_policy"] = {"policy": "fitted", "bounds": [-3.0, 1.5]}
+    monkeypatch.setattr(cli.kdata, "constant_bounds",
+                        lambda mech: np.array([[-8.0, 14.0], [-8.0, 14.0]]))
+    seen = []
+
+    def walk(residual, theta, bounds, names, **kwargs):
+        seen.append(np.asarray(bounds))
+        raise _WalkStarted
+
+    monkeypatch.setattr(cli.walk_mod, "profile", walk)
+    ctx = _ctx(tmp_path, report)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(_WalkStarted):
+        cli._profile(ctx)
+    assert seen[0][-1].tolist() == [-3.0, 1.5]

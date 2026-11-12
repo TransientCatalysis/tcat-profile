@@ -11,8 +11,6 @@ import numpy as np
 import pytest
 
 from tcat_profile import cli, walk as pf
-from tcat_profile.inputs import (ABSENT_SEED, ANCHOR, PARENT_SEED, FitInputsError,
-                                 classify_fit_inputs)
 from tcat_tool.sdk.contract import ToolError
 from tcat_tool.sdk.store.local import LocalStore
 
@@ -168,20 +166,6 @@ def store(tmp_path):
     _commit(s, PARENT, {"reduce-report.json": "{}", "parent-seed.json": "{}"})
     _commit(s, ANCHOR_FIT, {"report.json": "{}"})
     return s
-
-
-def test_a_fits_inputs_are_sorted_into_data_and_seeds(store):
-    record = {"inputs": [SPEC, DATA, PARENT, ANCHOR_FIT, ABSENT_FIT]}
-    sorted_inputs = classify_fit_inputs(store, record)
-    assert sorted_inputs.spec == SPEC
-    assert sorted_inputs.data == (DATA,)
-    assert sorted_inputs.seeds == ((PARENT, PARENT_SEED), (ANCHOR_FIT, ANCHOR),
-                                   (ABSENT_FIT, ABSENT_SEED))
-
-
-def test_absent_data_is_refused_by_name(store):
-    with pytest.raises(FitInputsError, match="conc-gone-2026-01-01-000009.*data"):
-        classify_fit_inputs(store, {"inputs": [SPEC, "conc-gone-2026-01-01-000009"]})
 
 
 def test_a_fit_seeded_from_a_parent_seed_or_an_absent_anchor_is_rebuilt(store, monkeypatch):

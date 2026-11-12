@@ -246,3 +246,14 @@ def test_a_reoptimisation_that_leaves_the_solution_manifold_is_discarded():
     assert any(not gate([p, reopt_b(p)]) for p in open_pins), "gate never binding"
     assert len(gated.points["a"]) < len(open_walk.points["a"]), \
         (gated.points["a"], open_walk.points["a"])
+
+
+def test_the_walk_reads_the_threshold_off_the_fitters_module_not_a_copy():
+    """One F-form threshold and one effective sample size for the reduction gate and
+    the profile: a copy here would drift. (This check used to live in tcat-fit's
+    tests, which would skip it wherever this downstream tool is not installed.)"""
+    from tcat_fit import threshold
+    from tcat_profile import walk
+
+    assert walk.f_form_threshold is threshold.f_form_threshold
+    assert walk.effective_n is threshold.effective_n
