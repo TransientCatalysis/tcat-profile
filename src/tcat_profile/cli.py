@@ -278,6 +278,14 @@ def _profile(ctx: RunContext) -> None:
     ended = {n: dict(result.ended_because.get(n, {})) for n in walked}
     states = {n: _state(result.lower[names.index(n)], result.upper[names.index(n)], ended[n])
               for n in walked}
+    # A bound found with a held parameter fixed is a bound at that value. Where the
+    # fit records that a constant is determined ONLY through a held value it did not
+    # identify (`conditional_on`: the anchor's undetermined scale), a two-sided walk
+    # is still that conditional statement, so the constant is not counted
+    # identifiable; the walk and its bounds are kept, labelled.
+    conditional = {str(k): list(v) for k, v in (entry.get("conditional_on") or {}).items()
+                   if k in states}
+    identified = [n for n, s in states.items() if s == "two-sided" and n not in conditional]
     best = np.asarray(result.best_point if result.best_point is not None else theta, float)
     ctx.log(f"reference moved {result.reference_moved:.2%}; "
             + ", ".join(f"{n} {s}" for n, s in states.items()))
@@ -286,6 +294,7 @@ def _profile(ctx: RunContext) -> None:
         **result.as_dict(),
         "fit": ctx.inputs[0], "run": entry["label"], "temperature_K": float(run.temperature_K),
         "walked": walked, "states": states, "ended_because": ended, "held": held,
+        "conditional_on": conditional,
         "best_point": [float(v) for v in best],
         "rss_at_fit_optimum": rss,
         "admissibility": f"every re-optimisation gated on the integrator certificate <= "
@@ -316,8 +325,9 @@ def _profile(ctx: RunContext) -> None:
         identifiability={
             "criterion": (f"profile likelihood: the residual crosses the F-form threshold at "
                           f"{level:g} on both sides, at effective n {result.n_eff:.0f}"),
-            "identifiable": [n for n, s in states.items() if s == "two-sided"],
-            "unidentifiable": [n for n, s in states.items() if s != "two-sided"],
+            "identifiable": identified,
+            "unidentifiable": [n for n in states if n not in identified],
+            "conditional_on": conditional,
             "states": states,
             "ended_because": ended,
             "lower": {n: result.lower[names.index(n)] for n in walked},
@@ -327,7 +337,10 @@ def _profile(ctx: RunContext) -> None:
         notes=("A profile carries BOUNDS, not samples: the one sample row is the fit's optimum. "
                "Read identifiability.lower/upper, the three-state `states` and, per side, "
                "`ended_because` (crossed, crossed-at-bracket-edge, no-crossing, left-the-box, "
-               "unintegrable, early-break); profile-report.json holds the walk itself."),
+               "unintegrable, early-break); profile-report.json holds the walk itself. "
+               "Every bound holds what the fit held at its value; a constant in "
+               "`conditional_on` was determined only through such a value that the fit did "
+               "not identify, and is not counted identifiable whatever its state."),
     ).write(ctx.workdir)
 
 

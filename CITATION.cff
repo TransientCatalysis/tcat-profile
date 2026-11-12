@@ -7,7 +7,7 @@ abstract: >-
   and held set, minted as an uncertainty ensemble whose best point tcat-fit can refit from.
 type: software
 version: 0.2.0
-date-released: "2026-10-01"
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-profile"
 keywords:
