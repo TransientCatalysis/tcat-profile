@@ -48,7 +48,7 @@ def _patched(monkeypatch, *, reported_rss, rss, n_runs=1):
     monkeypatch.setattr(cli.mech_mod, "from_document", lambda d: SimpleNamespace())
     monkeypatch.setattr(cli.mech_mod, "spec_reactor", lambda m: None)
     run = SimpleNamespace(temperature_K=459.15)
-    monkeypatch.setattr(cli, "_rebuild_runs", lambda s, r, m: ([run] * n_runs, {}))
+    monkeypatch.setattr(cli, "_rebuild_runs", lambda s, r, m, log=None: ([run] * n_runs, {}))
     resid = np.sqrt(rss) * np.ones(1)
     monkeypatch.setattr(cli.kdata, "_make_residual",
                         lambda *a, **k: (None, lambda v: resid, lambda v: 0.0))
@@ -79,7 +79,6 @@ def test_a_fit_with_several_runs_needs_the_run_named(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("parameters,match", [
-    ({"restarts": 3}, "not implemented"),
     ({"constants": "k9"}, "cannot walk"),
 ])
 def test_a_parameter_the_walk_cannot_honour_is_refused(tmp_path, monkeypatch, parameters, match):

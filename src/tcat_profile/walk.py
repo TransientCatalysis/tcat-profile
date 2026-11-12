@@ -32,17 +32,29 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy import optimize, stats
+from scipy import optimize
 
+from tcat_fit.threshold import effective_n, f_form_threshold
 
-# The threshold machinery moved to `tcat_fit.threshold` on 2026-09-28 (a tool
-# spoke needs it and may not import a campaign); re-exported here unchanged so
-# every pipeline and test that reads it off this module keeps working.
-from tcat_fit.threshold import (  # noqa: E402,F401
-    effective_n,
-    f_form_threshold,
-    integrated_autocorrelation,
-)
+#: Why one side of one constant's profile ended, recorded per side
+#: (`ProfileResult.ended_because`). A missing bound has four causes and a reader
+#: cannot judge one without knowing which: no crossing inside the walk's budget is
+#: evidence of flatness, a walk that left the parameter box or could not integrate
+#: is not, and an early break with no bracket says the reference moved under it.
+CROSSED = "crossed"
+#: A crossing was bracketed, but a bisection point could not be re-optimised (every
+#: start failed). The bound is reported at the OUTER edge of the bracket left, so
+#: the interval can only be too wide, never too narrow.
+CROSSED_AT_BRACKET_EDGE = "crossed-at-bracket-edge"
+NO_CROSSING = "no-crossing"          # max_steps walked, every point below threshold
+LEFT_THE_BOX = "left-the-box"        # the next pin was outside the parameter bounds
+UNINTEGRABLE = "unintegrable"        # every start failed at the next pin
+EARLY_BREAK = "early-break"          # the walk stopped above 1.5x threshold against the
+                                     # fit's RSS, but no bracket exists against the
+                                     # final reference (the reference moved)
+#: The walk's own stop reasons, mapped to the side's reason when no crossing is found.
+_WALK_STOP = {"max-steps": NO_CROSSING, "left-the-box": LEFT_THE_BOX,
+              "unintegrable": UNINTEGRABLE, "above-threshold": EARLY_BREAK}
 
 
 @dataclass
@@ -65,6 +77,9 @@ class ProfileResult:
     #: and reporting one would be reporting the walk's own assumption back.
     pinned: dict = field(default_factory=dict)
     settings: dict = field(default_factory=dict)
+    #: name -> {"lower": reason, "upper": reason} for every WALKED constant; the
+    #: reasons are the module constants above.
+    ended_because: dict = field(default_factory=dict)
 
     def half_width(self, j) -> float:
         sides = [abs(float(self.k_hat[j]) - b)
@@ -85,6 +100,7 @@ class ProfileResult:
             "points": {n: [[float(a), float(b)] for a, b in pts]
                        for n, pts in self.points.items()},
             "settings": dict(self.settings),
+            "ended_because": {n: dict(v) for n, v in self.ended_because.items()},
         }
 
 
@@ -152,57 +168,82 @@ def _reopt(problem, j, pin, warm, k_hat, bounds, unheld, max_nfev, names, lines)
 def _walk_chain(problem, unit):
     """One constant's walk in one direction: a `tcat_fit.parallel` unit.
 
-    Returns the steps it took, `(pin, rss, point)` in order, and the progress
-    lines the serial walk would have logged, in order, for the caller to replay.
+    Returns the steps it took, `(pin, rss, point)` in order, the progress lines
+    the serial walk would have logged, in order, for the caller to replay, and why
+    the walk stopped (a key of `_WALK_STOP`).
     """
     (j, direction, k_hat, bounds, unheld, step_decades, max_steps, max_nfev,
      threshold, rss_ref, names) = unit
     name = names[j]
     steps, lines = [], []
     warm_full = k_hat.copy()
+    stopped = "max-steps"
     for s in range(1, max_steps + 1):
         pin = float(k_hat[j]) + direction * step_decades * s
         if pin < bounds[j, 0] or pin > bounds[j, 1]:
+            stopped = "left-the-box"
             break
         rss, at = _reopt(problem, j, pin, (warm_full, k_hat), k_hat, bounds, unheld,
                          max_nfev, names, lines)
         if not np.isfinite(rss):
             lines.append(f"{name} {pin:+.2f}: model unintegrable; direction ends")
+            stopped = "unintegrable"
             break
         warm_full = at
         steps.append((pin, rss, at))
         lines.append(f"{name} {pin:+.2f}: rss {rss:.5g}")
         if rss > threshold * rss_ref * 1.5:
+            stopped = "above-threshold"
             break
-    return steps, lines
+    return steps, lines, stopped
 
 
 def _crossing(problem, unit):
     """Where one side of one constant's profile crosses the threshold: a
-    `tcat_fit.parallel` unit. The bracket from the walk is bisected to
-    `refine_decades`; None when the walk found no bracket on that side."""
-    (j, direction, ratio_pts, threshold, refine_decades, reference, k_hat, bounds,
+    `tcat_fit.parallel` unit.
+
+    The bracket from the walk is bisected to `refine_decades`. Each bisection
+    point is re-optimised from the SAME kind of starts the walk used: the
+    re-optimised vectors at the two current bracket ends, plus the optimum. A
+    bisection that started from the optimum alone (as this did until 2026-11-12)
+    could land in a worse local minimum than the walk had found at a neighbouring
+    pin, read that as "above threshold", and move the bound inward -- the
+    narrow-and-wrong failure. A point where every start fails is NOT above the
+    threshold: bisection stops and the bound is reported at the bracket's OUTER
+    edge, which can only widen the interval.
+
+    Returns `(bound or None, lines, reason)`; `reason` is CROSSED or
+    CROSSED_AT_BRACKET_EDGE when a bound is returned, else None (the caller takes
+    the walk's own stop reason).
+    """
+    (j, direction, side_pts, threshold, refine_decades, reference, k_hat, bounds,
      unheld, max_nfev, names) = unit
     lines = []
-    side = [(pin, r) for pin, r in ratio_pts
+    # (pin, ratio, re-optimised vector), ordered outward from the optimum
+    side = [(pin, r, at) for pin, r, at in side_pts
             if direction * (pin - float(k_hat[j])) >= 0]
     side.sort(key=lambda t: direction * t[0])
-    for (x0, r0_), (x1, r1_) in zip(side, side[1:]):
+    for (x0, r0_, v0), (x1, r1_, v1) in zip(side, side[1:]):
         if (r0_ - threshold) * (r1_ - threshold) < 0:
-            lo_pin, hi_pin = sorted((x0, x1))
-            # bisect the bracket
-            while hi_pin - lo_pin > refine_decades:
-                mid = 0.5 * (lo_pin + hi_pin)
-                rss, _ = _reopt(problem, j, mid, (k_hat,), k_hat, bounds, unheld, max_nfev,
-                                names, lines)
-                r_mid = rss / reference
-                below = (r_mid < threshold)
-                if (direction > 0) == below:
-                    lo_pin = mid
+            # each end as (pin, re-optimised vector); `below` is the end under the
+            # threshold, whichever side of the bracket it is on
+            ends = [(x0, np.asarray(v0, float)), (x1, np.asarray(v1, float))]
+            below, above = (ends[0], ends[1]) if r0_ < threshold else (ends[1], ends[0])
+            while abs(above[0] - below[0]) > refine_decades:
+                mid = 0.5 * (below[0] + above[0])
+                rss, at = _reopt(problem, j, mid, (below[1], above[1], k_hat), k_hat, bounds,
+                                 unheld, max_nfev, names, lines)
+                if not np.isfinite(rss):
+                    outer = max(below[0], above[0], key=lambda x: direction * x)
+                    lines.append(f"{names[j]} {mid:+.3f}: no start re-optimised; the bound "
+                                 "is reported at the bracket's outer edge")
+                    return outer, lines, CROSSED_AT_BRACKET_EDGE
+                if rss / reference < threshold:
+                    below = (mid, at)
                 else:
-                    hi_pin = mid
-            return 0.5 * (lo_pin + hi_pin), lines
-    return None, lines
+                    above = (mid, at)
+            return 0.5 * (below[0] + above[0]), lines, CROSSED
+    return None, lines, None
 
 
 def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
@@ -287,8 +328,12 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
     n_eff = effective_n(segments)
     threshold = f_form_threshold(n_eff, p, level=level)
 
-    r0 = residual_np(k_hat)
-    rss_ref = float(r0 @ r0)
+    # Exactly rounded, like every re-optimisation's RSS: a BLAS dot product's last
+    # bit depends on the buffer's alignment, and the reference is what every
+    # ratio is formed against (tcat_fit.parallel.sum_of_squares).
+    from tcat_fit import parallel as _parallel
+
+    rss_ref = _parallel.sum_of_squares(np.asarray(residual_np(k_hat), float))
     best_seen = rss_ref
     best_point = k_hat.copy()
 
@@ -302,27 +347,26 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
               threshold, rss_ref, names)
              for j in walked for direction in (-1.0, +1.0)]
     if setup is not None:
-        from tcat_fit import parallel as _parallel
-
         chains = _parallel.map_units(_walk_chain, units, setup=setup, setup_args=setup_args,
                                      problem=problem, log=log)
     else:
         chains = [_walk_chain(problem, u) for u in units]
 
-    raw = {}
+    raw, stops = {}, {}
     chain = iter(chains)
     for j in walked:
         name = names[j]
-        pts = [(float(k_hat[j]), rss_ref)]
-        for _direction in (-1.0, +1.0):
-            steps, lines = next(chain)
+        pts = [(float(k_hat[j]), rss_ref, k_hat.copy())]
+        for direction in (-1.0, +1.0):
+            steps, lines, stopped = next(chain)
+            stops[(j, direction)] = stopped
             for pin, rss, at in steps:
                 if rss < best_seen:
                     best_seen, best_point = rss, np.asarray(at, float).copy()
-                pts.append((pin, rss))
+                pts.append((pin, rss, np.asarray(at, float)))
             for line in lines:
                 log(line)
-        raw[name] = sorted(pts)
+        raw[name] = sorted(pts, key=lambda t: t[0])
 
     # Normalise against the best point seen anywhere -- a ratio against a
     # reference the study itself undercut is not a likelihood ratio.
@@ -343,24 +387,25 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
             # report, not here (Raue et al. 2009).
             points[name] = [(float(k_hat[j]), 1.0)]
             continue
-        ratio_pts = [(pin, rss / reference) for pin, rss in raw[name]]
-        points[name] = ratio_pts
+        side_pts = [(pin, rss / reference, at) for pin, rss, at in raw[name]]
+        points[name] = [(pin, ratio) for pin, ratio, _at in side_pts]
         for direction in (-1.0, +1.0):
             crossing_slots.append((j, direction))
-            crossing_units.append((j, direction, ratio_pts, threshold, refine_decades, reference,
+            crossing_units.append((j, direction, side_pts, threshold, refine_decades, reference,
                                    k_hat, bounds, unheld, max_nfev, names))
     if setup is not None and crossing_units:
-        from tcat_fit import parallel as _parallel
-
         crossed = _parallel.map_units(_crossing, crossing_units, setup=setup,
                                       setup_args=setup_args, problem=problem, log=log)
     else:
         crossed = [_crossing(problem, u) for u in crossing_units]
-    found = {}
-    for slot, (value, lines) in zip(crossing_slots, crossed):
+    found, ended = {}, {}
+    for slot, (value, lines, reason) in zip(crossing_slots, crossed):
         for line in lines:
             log(line)
         found[slot] = value
+        side = "lower" if slot[1] < 0 else "upper"
+        ended.setdefault(names[slot[0]], {})[side] = (
+            reason if value is not None else _WALK_STOP[stops[slot]])
     for j, name in enumerate(names):
         lower.append(found.get((j, -1.0)))
         upper.append(found.get((j, +1.0)))
@@ -371,6 +416,7 @@ def profile(residual_np, k_hat, bounds, names, *, channel_residuals,
         lower=lower, upper=upper, points=points, reference_moved=moved,
         best_point=best_point,
         pinned={str(names[j]): v for j, v in sorted(held.items())},
+        ended_because=ended,
         settings={"step_decades": step_decades, "max_steps": max_steps,
                   "admissibility_gated": admissible is not None,
                   "refine_decades": refine_decades, "max_nfev": max_nfev,

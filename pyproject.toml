@@ -12,14 +12,18 @@ license = { text = "MIT" }
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+# numpy, scipy and jax are imported on every run (the walk and the rebuilt
+# residual), so they are dependencies, not an extra.
 dependencies = [
-    "tcat-tool-standard>=0.5",
+    "tcat-tool-standard>=0.6.1",
     "tcat-kinetics>=0.1",
     "tcat-fit>=0.1",
+    "numpy",
+    "scipy",
+    "jax>=0.4",
 ]
 
 [project.optional-dependencies]
-fit = ["numpy", "scipy", "jax>=0.4"]
 dev = ["pytest>=7"]
 
 [project.scripts]

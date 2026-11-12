@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from tcat_fit import threshold as th
 from tcat_profile import walk as pf
 
 
@@ -80,7 +81,7 @@ def test_a_better_point_found_mid_walk_moves_the_reference_and_says_so():
 
 def test_the_autocorrelation_time_of_white_noise_is_about_one():
     rng = np.random.default_rng(0)
-    tau = pf.integrated_autocorrelation(rng.normal(size=4000))
+    tau = th.integrated_autocorrelation(rng.normal(size=4000))
     assert 0.8 < tau < 1.5, tau
 
 
@@ -93,13 +94,13 @@ def test_the_autocorrelation_time_of_an_ar1_series_is_its_known_value():
     x[0] = e[0]
     for i in range(1, n):
         x[i] = rho * x[i - 1] + e[i]
-    tau = pf.integrated_autocorrelation(x)
+    tau = th.integrated_autocorrelation(x)
     assert 15.0 < tau < 23.0, tau
 
 
 def test_the_f_form_threshold_is_wider_than_naive_chi_squared():
     naive = 1.0 + 3.841 / (200 - 8)
-    corrected = pf.f_form_threshold(130.0, 8)
+    corrected = th.f_form_threshold(130.0, 8)
     assert corrected > naive
 
 
@@ -124,7 +125,7 @@ def test_a_pinned_parameter_is_held_during_every_walk_and_leaves_the_dof():
     assert result.points["c"] == [(pytest.approx(float(x_hat[2])), 1.0)]
     assert result.settings["n_parameters"] == 2
     assert result.threshold_ratio == pytest.approx(
-        pf.f_form_threshold(result.n_eff, 2))
+        th.f_form_threshold(result.n_eff, 2))
 
     conditional = np.linalg.inv(A[:, :2].T @ A[:, :2])
     marginal = np.linalg.inv(A.T @ A)

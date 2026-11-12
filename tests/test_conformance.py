@@ -67,7 +67,7 @@ def test_our_hashed_parameters_match_the_declaration():
     parser = PROFILE.build_parser()
     args = parser.parse_args(["--in", "fit-x-2026-01-01-abcdef", "--constants", "k2,k1",
                               "--run", "r1", "--level", "0.9", "--refine-decades", "0.02",
-                              "--restarts", "3", "--dry-run"])
+                              "--dry-run"])
     implemented = set(PROFILE.hashed_parameters(args, {}))
     assert declared == implemented, (declared, implemented)
 
@@ -78,8 +78,7 @@ def test_a_default_and_an_omitted_parameter_are_one_computation():
     parser = PROFILE.build_parser()
     bare = PROFILE.hashed_parameters(parser.parse_args(["--in", "fit-x-2026-01-01-abcdef"]), {})
     explicit = PROFILE.hashed_parameters(parser.parse_args(
-        ["--in", "fit-x-2026-01-01-abcdef", "--level", "0.95", "--refine-decades", "0.01",
-         "--restarts", "2"]), {})
+        ["--in", "fit-x-2026-01-01-abcdef", "--level", "0.95", "--refine-decades", "0.01"]), {})
     assert bare == explicit == {}
     ordered = PROFILE.hashed_parameters(parser.parse_args(
         ["--in", "fit-x-2026-01-01-abcdef", "--constants", "k2, k1"]), {})
