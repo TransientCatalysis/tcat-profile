@@ -43,9 +43,10 @@ from tcat_tool.sdk.provenance import read_record
 from tcat_kinetics import data as kdata
 from tcat_kinetics import integrate as kint
 from tcat_kinetics import mechanism as mech_mod
-from tcat_kinetics._cli import _short_name
+from tcat_tool.sdk import short_name
 
 from . import walk as walk_mod
+from tcat_kinetics.data import FitInputsError, classify_fit_inputs
 
 #: This repository, stamped into every record this tool writes (not hashed: the
 #: identity is the source digest; this says where that source lives).
@@ -55,11 +56,11 @@ SPOKE = "tcat-profile"
 #: passing it explicitly and leaving it out are one computation and one id.
 DEFAULT_LEVEL = 0.95
 DEFAULT_REFINE_DECADES = 0.01
-#: The walk re-optimises every pin from two starts (the warm chain and the
-#: optimum); that is the measured noise floor fix, built into `walk.profile`. A
-#: different count is declared and not implemented, so it is refused rather than
-#: hashed and ignored (fragile 47).
-RESTARTS = 2
+#: Every parameter this tool reads. Anything else is refused rather than hashed and
+#: ignored. There is no `restarts`: the walk re-optimises every pin from the warm
+#: chain and the optimum (the measured noise-floor fix, built into `walk.profile`),
+#: and a count nothing implements is not offered.
+KNOWN_PARAMETERS = frozenset({"constants", "run", "level", "refine_decades"})
 #: The rebuilt residual must reproduce the fit's reported RSS to this relative
 #: tolerance, or the walk would be over a different objective.
 RSS_RTOL = 1e-6
@@ -73,8 +74,6 @@ def _arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--level", type=float, default=None, help=f"confidence level (default {DEFAULT_LEVEL})")
     p.add_argument("--refine-decades", type=float, default=None,
                    help=f"bisection resolution of each crossing (default {DEFAULT_REFINE_DECADES})")
-    p.add_argument("--restarts", type=int, default=None,
-                   help=f"re-optimisation starts per pin; only {RESTARTS} is implemented")
 
 
 def _hashed(args, params: dict) -> dict:
@@ -82,13 +81,18 @@ def _hashed(args, params: dict) -> dict:
 
     A default is removed, so passing it and omitting it are one id. `constants` is
     a set -- the walk's order does not change its result -- so it is sorted.
-    `run` names which run is walked and is hashed whenever given."""
+    `run` names which run is walked and is hashed whenever given. Each may be a
+    flag or a `--param`; the two disagreeing is refused. An unknown `--param` never
+    gets here: the SDK refuses it (`known_parameters`)."""
     out = dict(params)
-    for flag, key in (("constants", "constants"), ("run", "run"), ("level", "level"),
-                      ("refine_decades", "refine_decades"), ("restarts", "restarts")):
-        value = getattr(args, flag)
-        if value is not None:
-            out.setdefault(key, value)
+    for key in ("constants", "run", "level", "refine_decades"):
+        value = getattr(args, key)
+        if value is None:
+            continue
+        if key in out and str(out[key]) != str(value):
+            raise ToolError(f"{key}: the flag says {value!r} and --param says "
+                            f"{out[key]!r}; pass one")
+        out[key] = value
     if "constants" in out:
         names = sorted({c.strip() for c in str(out["constants"]).split(",") if c.strip()})
         out["constants"] = ",".join(names)
@@ -100,17 +104,13 @@ def _hashed(args, params: dict) -> dict:
         out["refine_decades"] = float(out["refine_decades"])
         if out["refine_decades"] == DEFAULT_REFINE_DECADES:
             del out["refine_decades"]
-    if "restarts" in out:
-        out["restarts"] = int(out["restarts"])
-        if out["restarts"] == RESTARTS:
-            del out["restarts"]
     return out
 
 
 def _name(_args, inputs) -> str:
     stem = inputs[0].split("-20")[0] if inputs else "profile"
     parts = [p for p in stem.split("-") if p not in ("fit",)]
-    return _short_name("-".join(parts)) if parts else "profile"
+    return short_name("-".join(parts)) if parts else "profile"
 
 
 def _walk_problem(mech, run, censoring, solver):
@@ -137,34 +137,52 @@ def _read_spec(directory: Path) -> dict:
     raise ToolError(f"the fit's input 0 ({Path(directory).name}) is not a model specification")
 
 
-def _rebuild_runs(store, record: dict, mech) -> tuple[list, dict]:
+def _rebuild_runs(store, record: dict, mech, log=lambda _s: None) -> tuple[list, dict]:
     """The fit's runs, from the artifacts and settings its provenance names.
 
-    Mirrors the fitter: inputs after the specification are data, except a
-    warm-start anchor (a `report.json` and no `dataset.json`), which is skipped;
-    the recorded window is re-applied."""
+    Mirrors the fitter: inputs after the specification are data, except a seed --
+    a fit anchor, a reduction rung's parent seed, or one the store lacks (a seed is
+    recorded, not needed) -- which is skipped (`tcat_kinetics.data.classify_fit_inputs`); the
+    recorded window is re-applied. Missing data is refused by name."""
     settings = dict(record.get("parameters", {}))
     dt = float(settings.get("dt", 0.05))
+    try:
+        sorted_inputs = classify_fit_inputs(store, record)
+    except FitInputsError as exc:
+        raise ToolError(str(exc)) from None
+    for artifact_id, kind, _index in sorted_inputs.seeds:
+        log(f"skipping the fit's seed {artifact_id} ({kind})")
     runs = []
-    for artifact_id in record["inputs"][1:]:
+    for artifact_id in sorted_inputs.data:
         directory = Path(store.get(artifact_id))
-        if not (directory / "dataset.json").exists() and (directory / "report.json").exists():
-            continue
-        runs.append(kdata.run_from(mech, kdata.read_dataset_document(directory),
-                                   kdata.read_table(directory), dt))
-    if not runs:
-        raise ToolError("the fit's provenance names no data artifact after the specification")
+        try:
+            runs.append(kdata.run_from(mech, kdata.read_dataset_document(directory),
+                                       kdata.read_table(directory), dt))
+        except (FileNotFoundError, ValueError) as exc:
+            raise ToolError(f"the fit's data input {artifact_id} cannot be read as a "
+                            f"run: {exc}") from None
     if settings.get("start_time") is not None or settings.get("end_time") is not None:
         runs = [kdata.window(r, settings.get("start_time"), settings.get("end_time")) for r in runs]
     return runs, settings
 
 
-def _state(lower, upper) -> str:
+def _state(lower, upper, ended=None) -> str:
+    """The three-state reading of one walked constant, naming WHY a side has no bound.
+
+    `two-sided` stays bare (it is what `identifiable` is read from). A missing side
+    carries its `walk.ProfileResult.ended_because` reason, because "no bound" has
+    four causes a reader must tell apart: no crossing within the walk's budget is
+    evidence of flatness, while leaving the parameter box, an unintegrable pin, or
+    an early break with no bracket is not."""
+    ended = ended or {}
     if lower is not None and upper is not None:
         return "two-sided"
+    missing = [f"{side}: {ended[side]}" for side, bound in (("lower", lower), ("upper", upper))
+               if bound is None and side in ended]
+    detail = f" ({', '.join(missing)})" if missing else ""
     if lower is not None or upper is not None:
-        return "one-sided"
-    return "no crossing"
+        return "one-sided" + detail
+    return "no crossing" + detail
 
 
 def _profile(ctx: RunContext) -> None:
@@ -182,11 +200,7 @@ def _profile(ctx: RunContext) -> None:
     if mech_mod.spec_reactor(mech):
         raise ToolError("an axial (packed-bed) fit is not implemented here; its residual is "
                         "the bed's, and a full-fidelity walk is not affordable (declaration)")
-    if int(ctx.parameters.get("restarts", RESTARTS)) != RESTARTS:
-        raise ToolError(f"restarts={ctx.parameters['restarts']} is declared and not implemented; "
-                        f"the walk re-optimises each pin from {RESTARTS} starts")
-
-    runs, settings = _rebuild_runs(ctx.store, record, mech)
+    runs, settings = _rebuild_runs(ctx.store, record, mech, log=ctx.log)
     entries = report["runs"]
     if len(entries) != len(runs):
         raise ToolError(f"the fit reports {len(entries)} runs and its provenance rebuilt {len(runs)}")
@@ -227,8 +241,11 @@ def _profile(ctx: RunContext) -> None:
     def residual(v):
         return np.asarray(resid_fn(jnp.asarray(v)))
 
-    r0 = residual(theta)
-    rss = float(r0 @ r0)
+    # Exactly rounded (a BLAS dot product's last bit depends on the
+    # buffer's alignment), the same reduction every re-optimisation's RSS uses.
+    from tcat_fit.parallel import sum_of_squares
+
+    rss = sum_of_squares(residual(theta))
     reported = float(entry["objective_sum_of_squares"])
     if not np.isclose(rss, reported, rtol=RSS_RTOL, atol=0.0):
         raise ToolError(
@@ -237,8 +254,12 @@ def _profile(ctx: RunContext) -> None:
     ctx.log(f"walking {entry['label']} at {run.temperature_K - 273.15:.0f} C: residual reproduced "
             f"(RSS {rss:.6g}), held {sorted(held) or 'nothing'}, solver {solver or kint.DEFAULT_SOLVER}")
 
+    # The scale's box is the one the fit RECORDED for this run (centred on the
+    # record's physical value when it states one), not the fixed default: a walk in
+    # a different box than the fit was refused outside would report a bound the fit
+    # never had, or miss one it did.
     bounds = np.vstack([np.array(kdata.constant_bounds(mech), float),
-                        np.array([kdata.LOG10_SCALE_BOUNDS])])
+                        np.array([kdata.fitted_scale_box(entry.get("scale_policy"))])])
     level = float(ctx.parameters.get("level", DEFAULT_LEVEL))
     refine = float(ctx.parameters.get("refine_decades", DEFAULT_REFINE_DECADES))
     result = walk_mod.profile(
@@ -254,7 +275,17 @@ def _profile(ctx: RunContext) -> None:
     # and an unwalked one has no bound sought: labelling either "no crossing" would
     # read as "unbounded", which is a finding nobody made.
     walked = list(only) if only is not None else [n for n in names if n not in held]
-    states = {n: _state(result.lower[names.index(n)], result.upper[names.index(n)]) for n in walked}
+    ended = {n: dict(result.ended_because.get(n, {})) for n in walked}
+    states = {n: _state(result.lower[names.index(n)], result.upper[names.index(n)], ended[n])
+              for n in walked}
+    # A bound found with a held parameter fixed is a bound at that value. Where the
+    # fit records that a constant is determined ONLY through a held value it did not
+    # identify (`conditional_on`: the anchor's undetermined scale), a two-sided walk
+    # is still that conditional statement, so the constant is not counted
+    # identifiable; the walk and its bounds are kept, labelled.
+    conditional = {str(k): list(v) for k, v in (entry.get("conditional_on") or {}).items()
+                   if k in states}
+    identified = [n for n, s in states.items() if s == "two-sided" and n not in conditional]
     best = np.asarray(result.best_point if result.best_point is not None else theta, float)
     ctx.log(f"reference moved {result.reference_moved:.2%}; "
             + ", ".join(f"{n} {s}" for n, s in states.items()))
@@ -262,7 +293,8 @@ def _profile(ctx: RunContext) -> None:
     profile_report = {
         **result.as_dict(),
         "fit": ctx.inputs[0], "run": entry["label"], "temperature_K": float(run.temperature_K),
-        "walked": walked, "states": states, "held": held,
+        "walked": walked, "states": states, "ended_because": ended, "held": held,
+        "conditional_on": conditional,
         "best_point": [float(v) for v in best],
         "rss_at_fit_optimum": rss,
         "admissibility": f"every re-optimisation gated on the integrator certificate <= "
@@ -293,16 +325,22 @@ def _profile(ctx: RunContext) -> None:
         identifiability={
             "criterion": (f"profile likelihood: the residual crosses the F-form threshold at "
                           f"{level:g} on both sides, at effective n {result.n_eff:.0f}"),
-            "identifiable": [n for n, s in states.items() if s == "two-sided"],
-            "unidentifiable": [n for n, s in states.items() if s != "two-sided"],
+            "identifiable": identified,
+            "unidentifiable": [n for n in states if n not in identified],
+            "conditional_on": conditional,
             "states": states,
+            "ended_because": ended,
             "lower": {n: result.lower[names.index(n)] for n in walked},
             "upper": {n: result.upper[names.index(n)] for n in walked},
             "reference_moved": float(result.reference_moved),
         },
         notes=("A profile carries BOUNDS, not samples: the one sample row is the fit's optimum. "
-               "Read identifiability.lower/upper and the three-state `states`; profile-report.json "
-               "holds the walk itself."),
+               "Read identifiability.lower/upper, the three-state `states` and, per side, "
+               "`ended_because` (crossed, crossed-at-bracket-edge, no-crossing, left-the-box, "
+               "unintegrable, early-break); profile-report.json holds the walk itself. "
+               "Every bound holds what the fit held at its value; a constant in "
+               "`conditional_on` was determined only through such a value that the fit did "
+               "not identify, and is not counted identifiable whatever its state."),
     ).write(ctx.workdir)
 
 
@@ -322,6 +360,7 @@ PROFILE = Tool(
     max_inputs=1,
     add_arguments=_arguments,
     hashed_parameters=_hashed,
+    known_parameters=KNOWN_PARAMETERS,
     artifact_name=_name,
     default_durability="durable",
     notes="tcat-profile. Gradientless per-temperature fits only.",

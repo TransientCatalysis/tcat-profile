@@ -1,25 +1,41 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-profile"
-version = "0.1.0"
+dynamic = ["version"]
 description = "tcat-profile: a profile-likelihood walk over one run of a per-temperature fit -- the F-form threshold at the effective sample size, every re-optimisation gated on the integrator certificate -- minted as an uncertainty ensemble whose best point tcat-fit can refit from."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+# numpy, scipy and jax are imported on every run (the walk and the rebuilt
+# residual), so they are dependencies, not an extra.
 dependencies = [
-    "tcat-tool-standard>=0.5",
-    "tcat-kinetics>=0.1",
-    "tcat-fit>=0.1",
+    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...), sdk.short_name
+    "tcat-kinetics>=0.2",           # classify_fit_inputs, fitted_scale_box
+    "tcat-fit>=0.2",                # threshold, parallel.sum_of_squares
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.30",
 ]
 
 [project.optional-dependencies]
-fit = ["numpy", "scipy", "jax>=0.4"]
 dev = ["pytest>=7"]
 
 [project.scripts]
@@ -29,10 +45,18 @@ tcat-profile = "tcat_profile.cli:profile_main"
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-profile"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
-"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
+
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_profile.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
+[tool.setuptools.package-data]
+tcat_profile = ["_tcat_build.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

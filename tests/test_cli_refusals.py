@@ -48,7 +48,7 @@ def _patched(monkeypatch, *, reported_rss, rss, n_runs=1):
     monkeypatch.setattr(cli.mech_mod, "from_document", lambda d: SimpleNamespace())
     monkeypatch.setattr(cli.mech_mod, "spec_reactor", lambda m: None)
     run = SimpleNamespace(temperature_K=459.15)
-    monkeypatch.setattr(cli, "_rebuild_runs", lambda s, r, m: ([run] * n_runs, {}))
+    monkeypatch.setattr(cli, "_rebuild_runs", lambda s, r, m, log=None: ([run] * n_runs, {}))
     resid = np.sqrt(rss) * np.ones(1)
     monkeypatch.setattr(cli.kdata, "_make_residual",
                         lambda *a, **k: (None, lambda v: resid, lambda v: 0.0))
@@ -79,7 +79,6 @@ def test_a_fit_with_several_runs_needs_the_run_named(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("parameters,match", [
-    ({"restarts": 3}, "not implemented"),
     ({"constants": "k9"}, "cannot walk"),
 ])
 def test_a_parameter_the_walk_cannot_honour_is_refused(tmp_path, monkeypatch, parameters, match):
@@ -121,3 +120,56 @@ def test_only_walked_constants_get_a_profile_state(tmp_path, monkeypatch):
     assert written["states"] == {"k1": "two-sided"}
     ensemble = json.loads((ctx.workdir / "ensemble.json").read_text())
     assert ensemble["identifiability"]["states"] == {"k1": "two-sided"}
+
+
+def test_a_two_sided_walk_conditional_on_an_unidentified_held_scale_is_not_identifiable(
+        tmp_path, monkeypatch):
+    """The fit marked k1 as determined only through the scale it held at a value the
+    anchor did not identify; a two-sided walk at that held value is the same
+    conditional statement, so the walk keeps its bounds and does not count k1."""
+    from tcat_profile.walk import ProfileResult
+
+    report, _ = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    report["runs"][0]["pinned"] = {"log10_scale": -2.0}
+    report["runs"][0]["conditional_on"] = {"k1": ["log10_scale"]}
+    names = ("k1", "k2", "log10_scale")
+    result = ProfileResult(names=names, k_hat=np.array([1.0, 2.0, -2.0]), rss_reference=1e-5,
+                           threshold_ratio=1.02, n_eff=100.0, lower=[0.8, 1.9, None],
+                           upper=[1.2, 2.1, None], points={n: [] for n in names},
+                           best_point=np.array([1.0, 2.0, -2.0]))
+    monkeypatch.setattr(cli.walk_mod, "profile", lambda *a, **k: result)
+    monkeypatch.setattr(cli.kdata, "constant_bounds", lambda m: [[-8.0, 13.0], [-8.0, 13.0]])
+    ctx = _ctx(tmp_path, report)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    cli._profile(ctx)
+    ident = json.loads((ctx.workdir / "ensemble.json").read_text())["identifiability"]
+    assert ident["states"] == {"k1": "two-sided", "k2": "two-sided"}
+    assert ident["identifiable"] == ["k2"]
+    assert ident["unidentifiable"] == ["k1"]
+    assert ident["conditional_on"] == {"k1": ["log10_scale"]}
+
+
+class _WalkStarted(Exception):
+    pass
+
+
+def test_the_walk_box_for_the_scale_is_the_one_the_fit_recorded(tmp_path, monkeypatch):
+    """The scale's box is read from the run's `scale_policy` (the fitter centres it on
+    the record's physical value), not the fixed default: a walk in a box the fit was
+    not refused outside of reports bounds the fit never had."""
+    report, _walked = _patched(monkeypatch, reported_rss=1.0e-5, rss=1.0e-5)
+    report["runs"][0]["scale_policy"] = {"policy": "fitted", "bounds": [-3.0, 1.5]}
+    monkeypatch.setattr(cli.kdata, "constant_bounds",
+                        lambda mech: np.array([[-8.0, 14.0], [-8.0, 14.0]]))
+    seen = []
+
+    def walk(residual, theta, bounds, names, **kwargs):
+        seen.append(np.asarray(bounds))
+        raise _WalkStarted
+
+    monkeypatch.setattr(cli.walk_mod, "profile", walk)
+    ctx = _ctx(tmp_path, report)
+    ctx.store = SimpleNamespace(get=lambda aid: tmp_path)
+    with pytest.raises(_WalkStarted):
+        cli._profile(ctx)
+    assert seen[0][-1].tolist() == [-3.0, 1.5]

@@ -26,13 +26,26 @@ tcat-profile --in <fit id> --run <run label> --constants k_1,k_2 --store <store>
   profile reads several times too tight.
 - **Only solutions.** Every re-optimisation is gated on the integrator's certificate, as a
   fit's multistarts are; an unconverged trajectory can fit better than any solution.
+- **Bounds that err wide, never narrow.** Each crossing is bisected from the same starts the
+  walk used (the re-optimised points at the bracket's two ends, and the optimum). A bisection
+  point that no start can re-optimise stops the bisection, and the bound is reported at the
+  bracket's outer edge.
+- **A reason for every missing bound.** Per walked constant and side, `ended_because` is one
+  of `crossed`, `crossed-at-bracket-edge`, `no-crossing` (the walk ran its budget below the
+  threshold), `left-the-box` (the next pin was outside the parameter's bounds),
+  `unintegrable` (no start re-optimised at the next pin) or `early-break` (the walk stopped
+  above the threshold against the fit's residual, but no bracket exists against the lower
+  reference it found). Only `no-crossing` is evidence that the profile is flat.
+- **Seeds are not data.** A fit seeded from an anchor, a profile's best point or a reduction
+  rung's `parent-seed.json` is rebuilt without the seed, and a seed missing from the store is
+  skipped (a seed is recorded, not needed); missing DATA is refused by name.
 
 ## What it writes
 
 | file | |
 |---|---|
-| `ensemble.json` | method `profile_likelihood`, approximation `profiled`. A profile carries bounds, not samples: per walked constant the lower and upper crossing and its state, *two-sided*, *one-sided* or *no crossing*, under `identifiability` |
-| `profile-report.json` | the walk itself: every pin and its residual ratio, the threshold, `reference_moved`, `best_point` |
+| `ensemble.json` | method `profile_likelihood`, approximation `profiled`. A profile carries bounds, not samples: per walked constant the lower and upper crossing and its state, *two-sided*, *one-sided* or *no crossing*, under `identifiability`, with the missing side's reason in parentheses and `ended_because` beside it |
+| `profile-report.json` | the walk itself: every pin and its residual ratio, the threshold, `reference_moved`, `best_point`, `ended_because` |
 | `report.json` | the best point in the shape `tcat-fit` reads as an anchor |
 
 A walk that finds a lower residual than the fit (`reference_moved > 0`) is saying the fit
@@ -40,12 +53,13 @@ is not at its optimum. The response is a refit from the best point:
 `tcat-fit --in <spec> --in <data> --in <this profile>`. That anchor is a seed, recorded and
 not audited against a lockfile (contract 0.4.0).
 
-Refuses joint and axial fits by name.
+Refuses joint and axial fits by name, and any `--param` other than `constants`, `run`,
+`level` and `refine_decades`.
 
 ## Install and test
 
 ```bash
-pip install -e ".[fit,dev]"        # with tcat-tool-standard, tcat-kinetics, tcat-fit installed first
+pip install -e ".[dev]"            # with tcat-tool-standard, tcat-kinetics, tcat-fit installed first
 pytest -q
 tcat-conform tcat-profile --as tcat-profile
 ```

@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from tcat_fit import threshold as th
 from tcat_profile import walk as pf
 
 
@@ -80,7 +81,7 @@ def test_a_better_point_found_mid_walk_moves_the_reference_and_says_so():
 
 def test_the_autocorrelation_time_of_white_noise_is_about_one():
     rng = np.random.default_rng(0)
-    tau = pf.integrated_autocorrelation(rng.normal(size=4000))
+    tau = th.integrated_autocorrelation(rng.normal(size=4000))
     assert 0.8 < tau < 1.5, tau
 
 
@@ -93,13 +94,13 @@ def test_the_autocorrelation_time_of_an_ar1_series_is_its_known_value():
     x[0] = e[0]
     for i in range(1, n):
         x[i] = rho * x[i - 1] + e[i]
-    tau = pf.integrated_autocorrelation(x)
+    tau = th.integrated_autocorrelation(x)
     assert 15.0 < tau < 23.0, tau
 
 
 def test_the_f_form_threshold_is_wider_than_naive_chi_squared():
     naive = 1.0 + 3.841 / (200 - 8)
-    corrected = pf.f_form_threshold(130.0, 8)
+    corrected = th.f_form_threshold(130.0, 8)
     assert corrected > naive
 
 
@@ -124,7 +125,7 @@ def test_a_pinned_parameter_is_held_during_every_walk_and_leaves_the_dof():
     assert result.points["c"] == [(pytest.approx(float(x_hat[2])), 1.0)]
     assert result.settings["n_parameters"] == 2
     assert result.threshold_ratio == pytest.approx(
-        pf.f_form_threshold(result.n_eff, 2))
+        th.f_form_threshold(result.n_eff, 2))
 
     conditional = np.linalg.inv(A[:, :2].T @ A[:, :2])
     marginal = np.linalg.inv(A.T @ A)
@@ -216,8 +217,8 @@ def test_only_walks_a_subset_while_the_rest_stay_free():
 
 def test_a_reoptimisation_that_leaves_the_solution_manifold_is_discarded():
     """`admissible` is the integrator's certificate. Without it the walk finds the
-    unconverged trajectories that outfit every solution (fragile 47): measured
-    2026-09-07 on B29 200 C, the reference "moved" 44.8% to a non-solution."""
+    unconverged trajectories that outfit every solution: measured 2026-09-07 on
+    real PRBS data, the reference "moved" by tens of per cent to a non-solution."""
     import numpy as _np
 
     from tcat_profile import walk as _pf
@@ -245,3 +246,14 @@ def test_a_reoptimisation_that_leaves_the_solution_manifold_is_discarded():
     assert any(not gate([p, reopt_b(p)]) for p in open_pins), "gate never binding"
     assert len(gated.points["a"]) < len(open_walk.points["a"]), \
         (gated.points["a"], open_walk.points["a"])
+
+
+def test_the_walk_reads_the_threshold_off_the_fitters_module_not_a_copy():
+    """One F-form threshold and one effective sample size for the reduction gate and
+    the profile: a copy here would drift. (This check used to live in tcat-fit's
+    tests, which would skip it wherever this downstream tool is not installed.)"""
+    from tcat_fit import threshold
+    from tcat_profile import walk
+
+    assert walk.f_form_threshold is threshold.f_form_threshold
+    assert walk.effective_n is threshold.effective_n
